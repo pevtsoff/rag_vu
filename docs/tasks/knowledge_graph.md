@@ -1,9 +1,14 @@
 # Task: Knowledge Graph Search (GraphRAG) at Ingestion and Retrieval
 
-## Status: proposed (2026-12-04)
+## Status: proposed (2026-12-04, revised the same day)
 
 Nothing is built yet. §1 is the tech-stack decision and needs sign-off before work starts.
 §2–§8 are the design. §9 lists the open questions.
+
+**Depends on `docs/tasks/ragas_evaluation.md`.** The graph is evaluated with that suite, on
+the **same test source, `tests/eval/test_data/consumer_law.pdf`**, and the same reviewed
+test set (§7.3). Build the Ragas suite and take its baseline **before** step 2 of the
+delivery plan (§8). Otherwise the graph's effect can't be measured.
 
 ## Goal
 
@@ -11,24 +16,27 @@ Build a **knowledge graph** of the corpus while a document is ingested, and use 
 **fourth retrieval source** next to vector, BM25 and exact-article search. The graph has to
 answer the questions the current retriever can't:
 
-- **Multi-hop / cross-act questions.** «Какая ответственность грозит организации за
-  непредставление сведений о работниках, состоящих на воинском учёте?». The duty is in
-  Постановление № 719, the fine is in КоАП ст. 21.4, and the question names neither. Vector
-  search finds one side at best.
-- **Reference chasing.** «в порядке, установленном статьёй 8 настоящего Федерального закона»:
-  the answer is in the article that is referenced, which often shares no words with the
-  question.
-- **Entity questions.** «Какие обязанности у работодателя по воинскому учёту?» The answer is
-  spread over many articles of several acts. Vector top-k returns three of them, while the
-  graph has an edge from `Работодатель` to every one.
+- **Multi-hop questions.** «Потребитель потребовал заменить некачественный товар, а продавец
+  затянул замену. Какую неустойку он заплатит?». The right to a replacement is in ст. 18, the
+  deadline in ст. 21 and the penalty in ст. 23 («за нарушение предусмотренных статьями 20, 21
+  и 22 настоящего Закона сроков…»). Vector search finds one or two of the three at best.
+  Across acts it's the same: a duty in Постановление № 719 and its fine in КоАП ст. 21.4.
+- **Reference chasing.** «в порядке, установленном статьёй 18 настоящего Закона»: the answer
+  is in the article that is referenced, which often shares no words with the question.
+- **Entity questions.** «Какие обязанности у продавца перед потребителем?» The answer is
+  spread over many articles. Vector top-k returns three of them, while the graph has an edge
+  from `Продавец` to every one.
 
-The corpus is a hierarchy of acts that cite each other (see `docs/vu_list.md`: 53-ФЗ → 
-Постановление № 719 → Приказ № 700, КоАП гл. 21). That makes it a very good fit for a graph,
-and much of the graph can be built **without an LLM**.
+Legal text is a hierarchy of articles that cite each other, inside one act (the consumer law
+is dense with «статьями 20, 21 и 22 настоящего Закона») and across acts (`docs/vu_list.md`:
+53-ФЗ → Постановление № 719 → Приказ № 700, КоАП гл. 21). That makes it a very good fit for
+a graph, and much of the graph can be built **without an LLM**. The design is generic for
+Russian legal acts. It isn't tied to one corpus.
 
-**Success criterion:** on a new multi-hop subset of the Ragas test set (§7), Context Recall
-and Context Entities Recall go up clearly when `GRAPH_RETRIEVAL_ENABLED=true`, and no metric
-drops on the existing single-hop questions.
+**Success criterion** (measured on `consumer_law.pdf` with the Ragas suite, §7.3): on the
+test set's `multi`-hop rows, Context Recall and Context Entities Recall improve with
+`GRAPH_RETRIEVAL_ENABLED=true` by more than noise (paired bootstrap), and no metric regresses
+on the `single`-hop rows.
 
 ---
 
@@ -72,7 +80,7 @@ FalkorDB, Memgraph, Kuzu / LadybugDB.
 
 | Database | Pros | Cons for RAG-VU |
 |---|---|---|
-| **Neo4j Community** | The industry standard. **Every** library above supports it, so we aren't locked into `neo4j-graphrag`. Native vector index and full-text index with a **Russian analyzer** (needed for entity linking, §5.1). Cypher with variable-length paths. Graph Data Science (Leiden, PageRank) if we need communities. Neo4j Browser/Bloom to **inspect the extracted graph**, which matters a lot while the ontology is tuned | ✅ **Chosen.** Cost: one more container (JVM, ~1–2 GB RAM). Writes are outside the PostgreSQL transaction, which is handled by keeping the graph derived and idempotent (§3.4). Community Edition is GPLv3 with no online backup. That's fine, because the graph is rebuildable |
+| **Neo4j Community** | The industry standard. **Every** library above supports it, so we aren't locked into `neo4j-graphrag`. Native vector index and full-text index with a **Russian analyzer** (needed for entity linking, §5.1). Cypher with variable-length paths. Graph Data Science (Leiden, PageRank) if we need communities. Neo4j Browser/Bloom to **inspect the extracted graph**, which matters a lot while the ontology is tuned | ✅ **Chosen.** Cost: one more container (JVM, ~1–2 GB RAM). Writes are outside the PostgreSQL transaction, which is handled by keeping the graph derived and idempotent (§3.4). Community Edition is GPLv3, with no online backup and only one user database. That's fine, because the graph is rebuildable, and tests and eval get their own container (§6) |
 | PostgreSQL + Apache AGE | The same database, so graph writes are atomic with the inbox/outbox, it joins directly with `documents.is_latest`, and there's one backup | ❌ **Runner-up.** No KG library except LightRAG supports AGE, so every writer and query is hand-written Cypher-in-SQL with `agtype` parsing over asyncpg (`LOAD 'age'` and a `search_path` on every connection). Releases come per PostgreSQL major and lag behind: for PG17 we'd use 1.6/1.7, and `MERGE … ON CREATE SET` only arrives in 1.8.0, which is out for PG18 only. The project has ~236 open issues, no graph algorithms, and no visual explorer. It would also be one more source build in `Dockerfile.postgres`, next to `pg_textsearch` |
 | Plain relational tables (`kg_entities`, `kg_relations`, `kg_mentions`) + recursive CTEs | The simplest option: Alembic, SQLAlchemy, fully transactional. 1–2 hop expansion is cheap at our size | ⚠️ Not a graph database, and no ecosystem. **This is the fallback if we decide against a new service.** The design in §2–§5 maps onto it 1:1, because every graph node already carries its PostgreSQL id |
 | FalkorDB | Very fast (Redis module, sparse matrices), GraphRAG-SDK | ❌ SSPL license, a smaller ecosystem, and it would replace or sit next to our Redis, which is only the Celery transport. Speed isn't our bottleneck (LLM extraction is) |
@@ -140,22 +148,24 @@ Resolution:
 
 ### 2.3. Layer C: semantic entities (LLM, strict schema)
 
-A fixed schema for this corpus (Russian military-registration law). Open-ended extraction
+A fixed **generic legal** schema: the types are concepts every Russian act has (who, which
+duty or right, what deadline, which penalty), so the same schema works on the evaluation
+source (`consumer_law.pdf`) and on the military-registration acts. Open-ended extraction
 produces noisy graphs, so `GraphSchema` is given **patterns** and
 `additional_node_types=False`, `additional_relationship_types=False`,
 `additional_patterns=False`.
 
-| Node type | Examples |
-|---|---|
-| `Authority` | военный комиссариат, орган местного самоуправления, Минобороны |
-| `Subject` | гражданин, работодатель / организация, ответственный за военно-учётную работу, военнообязанный, призывник |
-| `Obligation` | сообщить об изменении семейного положения, представить сведения |
-| `Right` | право на отсрочку |
-| `Deadline` | в двухнедельный срок, в 10-дневный срок |
-| `DocumentForm` | личная карточка Т-2, форма № 10, военный билет, удостоверение гражданина, подлежащего призыву |
-| `Sanction` | предупреждение или штраф от … до … рублей |
-| `Procedure` | постановка на воинский учёт, снятие с учёта, бронирование |
-| `Term` | defined terms («воинский учёт — это …») |
+| Node type | Examples: consumer law (evaluation) | Examples: воинский учёт |
+|---|---|---|
+| `Authority` | Роспотребнадзор, суд, орган местного самоуправления | военный комиссариат, Минобороны |
+| `Subject` | потребитель, продавец, изготовитель, исполнитель, импортёр, уполномоченная организация | гражданин, работодатель, ответственный за военно-учётную работу, призывник |
+| `Obligation` | заменить товар ненадлежащего качества, вернуть уплаченную сумму | сообщить об изменении семейного положения, представить сведения |
+| `Right` | право на отказ от исполнения договора, право на замену товара | право на отсрочку |
+| `Deadline` | в течение семи дней, в двадцатидневный срок, гарантийный срок | в двухнедельный срок |
+| `DocumentForm` | кассовый чек, договор, акт выполненных работ | личная карточка Т-2, форма № 10, военный билет |
+| `Sanction` | неустойка в размере одного процента цены товара, штраф 50 % от присуждённой суммы, компенсация морального вреда | предупреждение или штраф от … до … рублей |
+| `Procedure` | проверка качества товара, экспертиза товара | постановка на воинский учёт, бронирование |
+| `Term` | defined terms (the preamble: «потребитель — гражданин, …») | «воинский учёт — это …» |
 
 | Pattern |
 |---|
@@ -172,8 +182,9 @@ produces noisy graphs, so `GraphSchema` is given **patterns** and
 Provenance: every entity gets `-[:MENTIONED_IN]->(:Chunk)` and every relationship gets a
 `source_chunk_ids` list property. Retrieval reaches passages through these (§5).
 
-**The schema is a starting point.** It is reviewed in Neo4j Browser on 53-ФЗ and
-Постановление № 719 before the full corpus is extracted (§8, step 3). It lives in one module
+**The schema is a starting point.** It is reviewed in Neo4j Browser on `consumer_law.pdf`
+(the evaluation source) and on one military-registration act (53-ФЗ) before the full corpus
+is extracted (§8, step 3). It lives in one module
 (`app/adapters/outbound/graph/legal_graph_schema.py`) so it can be changed in one place. The
 extraction prompt says that names stay in **Russian, in the nominative case, singular**.
 
@@ -186,8 +197,8 @@ extraction prompt says that names stay in **Russian, in the nominative case, sin
   Their `MENTIONED_IN` edges point at version-specific chunks, so an old version's mentions
   are filtered out by PostgreSQL.
 - So the versioning endpoint (`POST /documents/{id}/versioning`), duplicates and soft deletes
-  need **no graph change**. Only a hard delete (flush/cleanup job) removes a document's
-  subgraph (§3.5).
+  need **no graph change**. Only wiping the data (`make flush`, `make down-v`) has to clear
+  the graph too (§3.5).
 
 ### 2.5. Identity and idempotency
 
@@ -225,10 +236,16 @@ status are known before extraction:
 - A new Compose service `worker-graph` (`--queues=graph`, `--concurrency=1`). It is bound by
   LLM calls, and one local Ollama model can't serve parallel extractions well.
 
-### 3.2. `compute` (outside any transaction, as `StageJob` requires)
+### 3.2. `prepare` and `compute`
 
-1. **Load** (`_load`): the document's retrievable nodes and their chunks, through
-   `NodeRepository` / `ChunkRepository`.
+`InboxJobRunner` runs a stage as claim → `prepare` (short read transaction) → `compute` (no
+PostgreSQL transaction) → `persist` (inside the transaction that also writes the next event
+and marks the inbox row processed). The slow work and the Neo4j write therefore belong in
+`compute`.
+
+1. **Load** (`_load`, in `prepare`): the document's nodes through
+   `NodeRepository.list_with_text` (already ordered by path), and their chunks through
+   `ChunkRepository`.
 2. **Layer A** from nodes and ltree paths: pure, no I/O.
 3. **Layer B**: `CitationParser` over node text: pure, no I/O.
 4. **Layer C**: the `GraphExtractor` port → `Neo4jGraphragExtractor` adapter.
@@ -245,17 +262,22 @@ status are known before extraction:
      stage fails only when more than `GRAPH_MAX_FAILURE_RATIO` (0.2) of units fail.
 5. **Embed** entity names and descriptions through the existing `Embedder` port, in batches
    (`EMBEDDING_BATCH_SIZE`).
+6. **Write the graph** as the last step of `compute`, through the `GraphWriter` port →
+   `Neo4jGraphWriter` adapter:
+   1. `DETACH DELETE` the document's existing layer-A/B subgraph and its `MENTIONED_IN` edges
+      (by `document_id`), so a rerun starts clean.
+   2. `MERGE` layers A, B and C in batches (`UNWIND $rows … MERGE`).
+
+   Writing in `persist` instead would hold the PostgreSQL transaction (and its row locks on
+   the pipeline and document) open for the whole Neo4j write.
 
 ### 3.3. `persist` / `_store`
 
-The graph is written by the `GraphWriter` port → `Neo4jGraphWriter` adapter, **before**
-the PostgreSQL transaction that marks the inbox row processed and stores
-`DocumentGraphedEvent`:
-
-1. `DETACH DELETE` the document's existing layer-A/B subgraph and its `MENTIONED_IN` edges
-   (by `document_id`), so a rerun starts clean.
-2. `MERGE` layers A, B and C in batches (`UNWIND $rows … MERGE`).
-3. Then the usual `StageJob.persist` transaction.
+`_store` writes only PostgreSQL: the extraction cache rows (§3.6) and
+`DocumentGraphedEvent`, with counts (entities, relations, citations) in its payload. Then
+`StageJob.persist` advances the pipeline as for any stage. `GRAPH` is now the last stage, so
+`pipeline.complete(GRAPH)` sets `SUCCEEDED` and `document.succeed()` runs here, not after
+versioning.
 
 ### 3.4. Consistency without a distributed transaction
 
@@ -272,13 +294,22 @@ by PostgreSQL ids, with a document-scoped delete first. So:
 
 ### 3.5. Deletion
 
-The flush/cleanup job that hard-deletes documents calls `GraphWriter.delete_document(id)`.
-Entities left without `MENTIONED_IN` edges are removed by a periodic
-`MATCH (e) WHERE NOT (e)-[:MENTIONED_IN]->() DETACH DELETE e` in `rebuild_graph --prune`.
+The code has **no job that hard-deletes documents**. Soft-deleted documents and duplicates
+keep their rows and are filtered out in PostgreSQL (§2.4), so their subgraphs are harmless.
+Data is only ever wiped as a whole:
+
+- `make flush` (drops the PostgreSQL schema) also runs `rebuild_graph --wipe`, which
+  `MATCH (n) DETACH DELETE n` and recreates the constraints and indexes.
+- `make down-v` also removes the `rag_vu-neo4j-data` volume.
+- `rebuild_graph --prune` removes subgraphs of documents that no longer exist in PostgreSQL,
+  and entities left without `MENTIONED_IN` edges
+  (`MATCH (e) WHERE NOT (e)-[:MENTIONED_IN]->() DETACH DELETE e`).
+- `GraphWriter.delete_document(id)` exists for the future hard-delete job and for
+  `rebuild_graph --document`.
 
 ### 3.6. `rebuild_graph` CLI
 
-`uv run python -m app.adapters.inbound.cli.rebuild_graph [--document UUID] [--layers A,B] [--prune]`
+`uv run python -m app.adapters.inbound.cli.rebuild_graph [--document UUID] [--layers A,B] [--prune] [--wipe]`
 
 - It rebuilds from PostgreSQL. Layers A and B take seconds for the whole corpus. Layer C reruns
   extraction, or reuses the **extraction cache** (`graph_extractions` table: `node_id`,
@@ -343,8 +374,12 @@ LLM call at query time**:
    question about a duty in Постановление № 719.
 
 The retriever returns `(node_id, graph_score, path_summary)`. **Passage text is loaded in
-PostgreSQL** with the same `latest_only` / `deleted_at` / duplicate filters as
-`article_candidates`, so the graph never surfaces an old or deleted version.
+PostgreSQL** by a new `node_candidates(node_ids, latest_only)` in
+`app/adapters/outbound/retrieval/candidate_queries.py`, built from the existing
+`version_filters` and `_node_rows`. Rows are formatted with `build_retrieved_context` like
+the BM25 and article sources, so graph passages carry the same `Документ:` / `Breadcrumbs:`
+header (the Ragas article hit-rate check parses it). The graph never surfaces an old or
+deleted version.
 
 ### 5.2. Fusion
 
@@ -384,7 +419,8 @@ the graph.
 | `GRAPH_RETRIEVAL_ENABLED` | `false` | Query: add the `graph` source |
 | `NEO4J_URI` | `bolt://neo4j:7687` | |
 | `NEO4J_USER` / `NEO4J_PASSWORD` | `neo4j` / — | Password from `.env`, never committed |
-| `NEO4J_DATABASE` | `neo4j` | |
+| `NEO4J_DATABASE` | `neo4j` | Community Edition has exactly **one** user database, so this can't separate prod, test and eval (see Compose below) |
+| `GRAPH_SCHEMA_VERSION` | `1` | Bumped with every change to `legal_graph_schema.py` or the extraction prompt; keys the extraction cache and the Ragas corpus fingerprint |
 | `GRAPH_LLM_PROVIDER` | `ollama` | `ollama` or `openrouter`, independent of `QUERY_LLM_PROVIDER` |
 | `GRAPH_LLM_MODEL` | `gpt-oss:20b` | Must support JSON / structured output |
 | `GRAPH_EXTRACTION_CONCURRENCY` | `1` | |
@@ -409,8 +445,15 @@ Compose:
   (`NEO4J_server_memory_heap_max__size=1G`, `NEO4J_server_memory_pagecache_size=512M`), and
   a healthcheck. Add the `neo4j` dependency to `worker-graph`, `query` and `api`.
 - `worker-graph` service (§3.1).
-- An integration test database: `NEO4J_TEST_URI`. Graph integration tests are skipped when
-  it's unset, the same as `TEST_DATABASE_URL`.
+- **A separate `neo4j-test` service** (profiles `test` and `eval`, no published ports, a
+  `tmpfs` data directory). Community Edition can't host a second database, and
+  `rag_vu_db`, `rag_vu_test` and `rag_vu_eval` sharing one graph would mix their entities
+  and break the integration tests' counts. Integration tests read `NEO4J_TEST_URI`, the Ragas
+  suite reads `TEST_EVAL_NEO4J_URI` (both `bolt://neo4j-test:7687`, with the eval suite
+  wiping the graph whenever it re-ingests). Graph tests are skipped when the variable is
+  unset, the same as `TEST_DATABASE_URL`. The integration and eval suites run one at a time,
+  so they can share the container.
+- `make flush` and `make down-v` clear the graph too (§3.5).
 
 Dependencies (`pyproject.toml`): `neo4j-graphrag[ollama,openai]` (pin a minor version) and
 `neo4j`.
@@ -430,6 +473,13 @@ Dependencies (`pyproject.toml`): `neo4j-graphrag[ollama,openai]` (pin a minor ve
   failure-ratio threshold, idempotent rerun (the writer is called with delete-then-merge).
 - Retriever fusion with a fake `GraphRetriever`: absent / empty / failing source → the same
   results as today.
+- `CitationParser` on real text from `consumer_law.pdf` (parsed once into a fixture):
+  «статьями 20, 21 и 22 настоящего Закона» in ст. 23 resolves to three internal targets.
+- **Update existing tests** for the sixth stage: `tests/unit/domain/test_pipeline.py`,
+  `tests/unit/application/test_pipeline_flow.py`, `test_stage_jobs.py`, the fakes in
+  `tests/unit/fakes/pipeline_harness.py`, and in integration
+  `test_an_upload_runs_all_five_stages` (rename it, add `graphed` to its `SELECT`, expect
+  `graph` after `versioning` in the drained order).
 
 ### 7.2. Integration (`tests/integration`, PostgreSQL + Neo4j)
 
@@ -438,25 +488,65 @@ Dependencies (`pyproject.toml`): `neo4j-graphrag[ollama,openai]` (pin a minor ve
 - Entity expansion returns only `is_latest` nodes when `latest_only=True`, and old-version
   nodes when `False`.
 - Neo4j down → the query still answers from three sources, and the span is marked as an error.
-- Hard delete removes the document's subgraph; `--prune` removes orphaned entities.
+- `rebuild_graph --prune` removes the subgraph of a document missing from PostgreSQL and
+  orphaned entities; `--wipe` leaves an empty graph with its constraints.
+- `PipelineRunner` (`tests/integration/pipeline_runner.py`) gets a `GraphStageJob` with a
+  fake extractor (no LLM) and the real `Neo4jGraphWriter`, so the full six-stage flow runs
+  against `neo4j-test`. With `NEO4J_TEST_URI` unset it uses `GRAPH_ENABLED=false` (stage
+  completes with no work).
 
 ### 7.3. Ragas (`tests/eval`, see `docs/tasks/ragas_evaluation.md`)
 
-- Add a **multi-hop subset** (~15 questions, human-reviewed) that needs two acts or a followed
-  reference, for example:
-  - «Какой штраф грозит организации за непредставление в военкомат сведений о принятых на
-    работу военнообязанных?» (Пост. 719 + КоАП 21.4)
-  - «В какой срок гражданин обязан сообщить в военкомат о переезде, и что ему грозит за
-    нарушение?» (53-ФЗ ст. 10 + КоАП)
-  - «Какие формы документов работодатель ведёт по воинскому учёту?» (Пост. 719 + Приказ 700)
-- Run the full test set with `GRAPH_RETRIEVAL_ENABLED` off and on, and record both runs in
-  Phoenix (the experiment name includes the flag).
-- **Acceptance:** on the multi-hop subset, Context Recall improves by **≥ 0.10** and Context
-  Entities Recall by **≥ 0.10**. On the existing set, no metric drops by more than 0.02.
-  Noise Sensitivity must not rise by more than 0.03.
-- Optional baseline: index the same acts with LightRAG (`mix` mode, same Ollama models) offline
-  and score it on the multi-hop subset, to check that our graph is competitive with an
-  off-the-shelf GraphRAG.
+The graph is evaluated with the Ragas suite **as specified there, with the same test source
+and the same test set**: `tests/eval/test_data/consumer_law.pdf` and
+`consumer_law_testset.jsonl`. There is no second corpus or second test set. That file's
+changes for this task (already written into it):
+
+- **Multi-hop rows.** Every row has `hops: "single" | "multi"`. A `multi` row lists two or
+  more `reference_articles` that its answer needs, and the test set holds at least
+  `min_multi_hop_samples` (15) of them. Examples on the consumer law:
+  - «Потребитель потребовал заменить некачественный товар, а продавец затянул замену. Какую
+    неустойку он заплатит?» (ст. 18, 21, 23)
+  - «Продавец не устранил недостатки товара в срок. Какие ещё требования может предъявить
+    потребитель и что грозит продавцу?» (ст. 18, 20, 23)
+  - «Можно ли вернуть товар надлежащего качества, купленный через интернет, и в какой срок
+    продавец обязан вернуть деньги?» (ст. 25, 26.1, 22)
+- **All-articles hit@k** (deterministic, no judge): the share of `multi` rows whose
+  retrieved contexts cover **every** reference article. "Any article" is too easy for a
+  multi-hop question. Every metric is also reported per `hops` group.
+- **Graph-aware corpus fingerprint and manifest.** The fingerprint includes `GRAPH_ENABLED`,
+  `GRAPH_SCHEMA_VERSION` and the extraction model, so a corpus ingested without the graph
+  is never reused for a graph run. The manifest records `GRAPH_RETRIEVAL_ENABLED` and the
+  other `GRAPH_*` retrieval settings.
+
+**How the comparison runs.** Ingest once with `GRAPH_ENABLED=true` (with
+`GRAPH_RETRIEVAL_ENABLED=false` the graph is built but not queried, so this corpus serves both
+runs). Then:
+
+1. Run the suite with `GRAPH_RETRIEVAL_ENABLED=false` and promote it as the baseline
+   (`make eval-baseline`). The same judge, test set and Ragas version are used, so the
+   manifests are comparable.
+2. Run it with `GRAPH_RETRIEVAL_ENABLED=true`. The suite's paired-bootstrap regression gate
+   (§4.6 of the Ragas task) now compares graph-on with graph-off sample by sample, and its
+   95% interval is the measured effect.
+
+**Acceptance** (on the paired intervals from step 2):
+
+- `multi` rows: the lower bound of the interval for Context Recall and for Context Entities
+  Recall is **above +0.05**, and all-articles hit@k improves by at least 0.15.
+- `single` rows: the regular regression gate passes (no interval entirely below
+  `-noise_tolerance`). Noise Sensitivity doesn't rise beyond `noise_tolerance`.
+- Both runs are in the `rag_vu_eval` Phoenix project, and the `retrieval.graph` span shows
+  why each `multi` row did or didn't improve.
+
+Optional baseline: index `consumer_law.pdf` with LightRAG (`mix` mode, the same Ollama
+models) offline and score it on the `multi` rows, to check that our graph is competitive with
+an off-the-shelf GraphRAG.
+
+**Limit.** `consumer_law.pdf` is one act, so it measures internal citations and entity
+expansion, not cross-act references (layer B's external resolution, placeholders). Those are
+covered by the unit and integration tests (§7.1, §7.2) and checked by hand on the
+military-registration acts in step 3 of §8.
 
 ### 7.4. Tracing (Phoenix)
 
@@ -473,15 +563,19 @@ Dependencies (`pyproject.toml`): `neo4j-graphrag[ollama,openai]` (pin a minor ve
 
 Each step can be merged on its own behind the flags.
 
+0. **Prerequisite:** the Ragas suite (`docs/tasks/ragas_evaluation.md`) works on
+   `consumer_law.pdf`, with the `multi`-hop rows reviewed.
 1. **Infrastructure.** The `neo4j` service, settings, driver factory, graph schema
    migrations (constraints on `id` / `key`, full-text and vector indexes), and an empty
    `GraphStageJob` that completes immediately. Pipeline stage, event, route, migration.
 2. **Layers A + B** (no LLM): `StructuralGraphBuilder`, `CitationParser`, writer, and
    `rebuild_graph --layers A,B`. Then the **citation expansion** retrieval only. *Measure
    with Ragas here first.* Citations alone may give most of the gain at zero LLM cost.
-3. **Layer C on two acts** (53-ФЗ, Пост. 719): extractor, schema, cache. Review the graph in
-   Neo4j Browser with a domain eye and tune the schema and prompt.
-4. **Layer C on the full corpus + entity expansion** in retrieval. Ragas acceptance (§7.3).
+3. **Layer C on `consumer_law.pdf`** (the evaluation source) and on 53-ФЗ: extractor,
+   schema, cache. Review both graphs in Neo4j Browser with a domain eye and tune the schema
+   and prompt. Check the cross-act citations of 53-ФЗ by hand.
+4. **Entity expansion** in retrieval, then the Ragas acceptance (§7.3). After that, extract
+   the rest of the military-registration corpus.
 5. **README, diagrams and `.env.example`**: a new `docs/diagrams/06_graph_stage.md`, an
    update of `05_query_and_retrieval.md`, and the README retrieval-logic section.
 6. Optional §5.4 phases, each with its own Ragas comparison.
@@ -496,8 +590,12 @@ Each step can be merged on its own behind the flags.
    `graph` a side consumer of `DocumentVersionedEvent` with its own status, so `SUCCEEDED`
    never waits for the LLM.
 3. **Ontology ownership.** Who reviews the layer-C schema and extraction samples (step 3)?
-4. **Non-legal documents.** For uploads without law structure, run layer C only with a
-   generic schema, or skip the graph? Proposed: skip it until there is such a corpus.
+4. **Non-legal documents.** Uploads without article structure get layer A only (sections
+   and chunks), and no layer B. The layer-C schema is legal, so it would extract little.
+   Proposed: skip layer C for them until there is such a corpus.
+5. **Cross-act evaluation.** `consumer_law.pdf` can't measure cross-act references (§7.3,
+   limit). If cross-act answers matter, a later task adds a second test source. Until then,
+   this task keeps one shared test source, as decided on 2026-12-04.
 
 ## Sources
 

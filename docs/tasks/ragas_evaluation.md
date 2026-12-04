@@ -8,6 +8,12 @@ the Russian Consumer Protection Law (`Закон РФ от 07.02.1992 N 2300-1 �
 потребителей»`) and scores it with Ragas. Regressions in retrieval or generation should then
 show up as failing tests with a per-sample report.
 
+**One test source for every evaluation.** `tests/eval/test_data/consumer_law.pdf` and its
+reviewed test set are the only evaluation corpus. `docs/tasks/knowledge_graph.md` is measured
+with this suite on the same file and test set (graph off vs graph on, §4.11), so this task
+already includes what that one needs: `hops` on every row (§3.4), all-articles hit@k
+(§4.5), and graph settings in the corpus fingerprint and the manifest (§4.3, §4.9).
+
 **Work from the Ragas skill.** The repo carries the `ragas` agent skill at
 `.claude/skills/ragas/SKILL.md` (§1.5). Load it before writing any Ragas code. It lists the
 current 0.4 API names and the old 0.1-era names that most online snippets still use
@@ -259,6 +265,13 @@ tests/eval/
   25% multi-hop specific. Keep it, but make sure about 30% of questions name an article
   number ("Что говорит статья 18…"), because the retriever has a dedicated exact-article
   path (`retrieval.article`).
+- **Multi-hop rows for the knowledge-graph task.** At least `min_multi_hop_samples` (15)
+  reviewed rows must need **two or more articles** for a complete answer, mostly through the
+  law's own cross-references (ст. 23 «за нарушение предусмотренных статьями 20, 21 и 22
+  настоящего Закона сроков», ст. 18 → 19–24, ст. 26.1 → 22). The built-in multi-hop
+  synthesizers produce some. Write the rest by hand during review (`"synthesizer_name":
+  "manual"`), and avoid naming the articles in these questions, so they test following a
+  reference, not exact-article lookup.
 - **Reference example:** the Ragas docs page
   [Testset Generation for RAG](https://docs.ragas.io/en/stable/concepts/test_data_generation/rag/#example_4)
   describes the model this factory follows. Queries are classified as single-hop vs
@@ -296,6 +309,7 @@ One JSON object per line:
   "synthesizer_name": "single_hop_specific_query_synthesizer",
   "persona": "потребитель",
   "kind": "rag",
+  "hops": "single",
   "reviewed": false
 }
 ```
@@ -321,11 +335,14 @@ it is validated on every load.
 - `tests/eval/testset/testset_row.py`: a pydantic model for one row with `extra="forbid"`.
   `kind` is `"rag"` or `"trap"`; `id` matches `^cl-\d{3}$`; `user_input` and `reference` are
   non-empty; `kind="rag"` requires at least one `reference_contexts` entry and one
-  `reference_articles` entry.
+  `reference_articles` entry. `hops` is `"single"` or `"multi"`; a `multi` row needs at
+  least two distinct `reference_articles`, a `single` row exactly one. Trap rows use
+  `"single"`.
 - The loader fails (not skips) on: a schema error, duplicate `id`s, duplicate `user_input`s
   after whitespace/case normalisation, a `reference_articles` value that isn't an article
   number in the parsed law (checked against the `LawArticleLoader` output), or fewer than
-  `min_reviewed_samples` reviewed `rag` rows or `min_trap_samples` reviewed `trap` rows.
+  `min_reviewed_samples` reviewed `rag` rows, `min_trap_samples` reviewed `trap` rows or
+  `min_multi_hop_samples` reviewed `multi` rows.
 - **Ids are stable.** Never renumber or reuse an id. Deleting a bad sample retires its id.
   Per-sample baseline comparison (§4.6) depends on it.
 - The run manifest (§4.9) records the testset's sha256 and row count. A changed testset
@@ -371,7 +388,7 @@ tests/eval/
 ├── test_noise_sensitivity.py
 ├── test_response_relevancy.py
 ├── test_faithfulness.py
-├── test_retrieval_hit_rate.py     # deterministic: article hit@k, MRR (no judge)
+├── test_retrieval_hit_rate.py     # deterministic: article hit@k, all-articles hit@k, MRR (no judge)
 └── test_trap_refusal.py           # DiscreteMetric on kind="trap" rows
 ```
 
@@ -386,6 +403,7 @@ suite adds only what `AppSettings` doesn't have:
 | Variable | Default | Purpose |
 |---|---|---|
 | `TEST_EVAL_DATABASE_URL` | none (suite skips if unset) | asyncpg URL of a **dedicated** DB, e.g. `rag_vu_eval`. Never the integration DB, which is truncated per test |
+| `TEST_EVAL_NEO4J_URI` | none | Only when `GRAPH_ENABLED=true` (`knowledge_graph.md`): the `neo4j-test` container, never the production graph. Neo4j Community has one database, so the suite wipes it whenever it re-ingests. With `GRAPH_ENABLED=true` and this unset, the suite fails at setup |
 | `RAGAS_JUDGE_PROVIDER` | `openrouter` | Which `AppSettings` connection the judge uses: `ollama_base_url`, or `openrouter_url` + `openrouter_api_key` |
 | `RAGAS_JUDGE_MODEL` | none (required) | Judge model name. Must differ from the answering model (see below) |
 | `RAGAS_GENERATOR_MODEL` | `RAGAS_JUDGE_MODEL` | Model for testset generation (§3.3) |
@@ -457,7 +475,9 @@ judge model, so runs can be compared.
      (`DoclingDocumentParser`, `DoclingHybridChunker`, `infrastructure.embedder`). It's
      idempotent, keyed on a **corpus fingerprint**, not just the PDF hash: sha256 of the PDF
      + embedding provider, model and dimension + chunker settings (max tokens, tokenizer) +
-     Docling version. Store the fingerprint in a small `eval_corpus_state` row (or the
+     Docling version + the graph settings once `knowledge_graph.md` lands (`GRAPH_ENABLED`,
+     `GRAPH_SCHEMA_VERSION`, graph extraction model), so a corpus ingested without the graph
+     is never reused for a graph run. Store the fingerprint in a small `eval_corpus_state` row (or the
      document's metadata). If it matches a `SUCCEEDED` document and `RAGAS_REINGEST` is
      false, reuse it; otherwise delete the old document's chunks and re-ingest. Keying on the
      PDF alone would silently evaluate stale vectors after an embedder change. Assert that the pipeline succeeded and that chunks
@@ -548,6 +568,12 @@ trustworthy signals in the suite, so they gate first and can run on every PR (§
   It shows rerank regressions that hit@k misses.
 - **Article-question hit rate**: hit@k restricted to questions that name an article, which
   exercises the `retrieval.article` path. It should be close to 1.0.
+- **All-articles hit@k** (`hops="multi"` rows only): the share of rows whose retrieved
+  contexts cover **every** value of `reference_articles`. "Any article" is too easy for a
+  question that needs several.
+
+Every metric in the report (the six Ragas metrics and the checks above) is also broken down
+by `hops`, so a change that helps multi-hop questions and hurts single-hop ones is visible.
 
 **`test_trap_refusal.py`**, the trap questions (custom metric): for samples whose reference says the law has no answer,
   the answer must say so instead of inventing a rule. Implement this as a Ragas
@@ -592,9 +618,11 @@ faithfulness            = 0.75
 article_hit_rate        = 0.80
 retrieval_mrr           = 0.60
 article_question_hit    = 0.95
+multi_hop_all_articles_hit = 0.40  # placeholder; set from the first baseline
 trap_refusal_min        = 1.0
 min_reviewed_samples    = 40
 min_trap_samples        = 3
+min_multi_hop_samples   = 15
 max_error_ratio         = 0.10
 noise_tolerance         = 0.02   # differences below this are noise (skill guideline)
 bootstrap_resamples     = 2000
@@ -674,7 +702,9 @@ Every run writes `tests/eval/reports/<run_id>/manifest.json`, and `summary.json`
 - testset path, sha256 and row counts by kind;
 - corpus fingerprint and ingestion pipeline id;
 - pipeline settings that affect answers (`QUERY_LLM_PROVIDER`, answering model, embedding
-  provider/model, rerank provider/model, `TOP_K`, …) read from `AppSettings`, never secrets;
+  provider/model, rerank provider/model, `TOP_K`, and, once the graph exists,
+  `GRAPH_RETRIEVAL_ENABLED` and the other `GRAPH_*` retrieval settings, …) read from
+  `AppSettings`, never secrets;
 - judge provider, model, temperature, and the self-judge flag;
 - `RAGAS_REUSE_ANSWERS` source run, if any; Phoenix project and session.
 
@@ -689,16 +719,32 @@ The eval suite is code that decides whether a change ships, so its own logic is 
 and runs in the normal `make test-unit` (no DB, no LLM). Modules that import `ragas` use
 `pytest.importorskip("ragas")`.
 
-- `TestsetRow` and the loader: schema errors, duplicates, unknown article numbers and the
-  minimum counts all fail.
+- `TestsetRow` and the loader: schema errors, duplicates, unknown article numbers, a `multi`
+  row with fewer than two articles, and the minimum counts all fail.
 - `corpus_fingerprint`: changes when any of its inputs change.
 - `judge_factory`: refuses a judge equal to the answering model unless the escape hatch is set.
 - `MetricRunner` with a fake metric: errors and NaN are counted, the error-ratio limit
   fails, values are aggregated correctly.
 - `gate.py` and `bootstrap_interval.py`: pass/fail on constructed paired data, the
   direction flip for Noise Sensitivity, and the skip when manifests are incompatible.
-- The breadcrumb article-number parser and hit@k / MRR on hand-built matches.
+- The breadcrumb article-number parser and hit@k / all-articles hit@k / MRR on hand-built
+  matches.
 - `RagasEmbedderAdapter` over a fake `Embedder`.
+
+### 4.11. Comparing pipeline variants (graph off vs on)
+
+The regression gate (§4.6) doubles as an A/B comparison. `knowledge_graph.md` §7.3 uses it
+like this:
+
+1. Ingest once with the variant's ingestion settings (`GRAPH_ENABLED=true`). The fingerprint
+   (§4.3) makes both runs share that corpus.
+2. Run with the feature off (`GRAPH_RETRIEVAL_ENABLED=false`) and promote it with
+   `make eval-baseline`.
+3. Run with it on. The paired per-sample interval against that baseline is the measured
+   effect, overall and per `hops` group.
+
+The judge, test set and Ragas version must be the same in both runs, which the manifest check
+already enforces. Restore the regular baseline afterwards if the feature isn't merged.
 
 ---
 
@@ -740,6 +786,8 @@ eval-baseline: ## Promote the latest run to tests/eval/baseline/ (commit with a 
   - mounts `tests/` and `media/rapidocr-models`;
   - sets `TEST_EVAL_DATABASE_URL=.../rag_vu_eval` and
     `OLLAMA_BASE_URL=${OLLAMA_DOCKER_BASE_URL}`;
+  - once the graph exists, sets `TEST_EVAL_NEO4J_URI=bolt://neo4j-test:7687` and depends on
+    the `neo4j-test` service (`knowledge_graph.md` §6);
   - sets `RAGAS_DO_NOT_TRACK=true` (§1.6);
   - sets `TRACING_ENABLED=true`, `PHOENIX_COLLECTOR_ENDPOINT=http://phoenix:6006/v1/traces`
     and `RAGAS_PHOENIX_URL=http://phoenix:6006`, and depends on the `phoenix` service;
@@ -809,8 +857,13 @@ scores are too noisy to block every PR on. Split it:
   the sample is too noisy, so fix that first.
 - **Single-turn only**: every sample is asked with empty history. Follow-up questions that
   rely on chat history are out of scope for this task.
-- **Single document**: the corpus is one law, so cross-document retrieval confusion isn't
-  measured. Adding a second law as a distractor corpus is a natural next step.
+- **Single document, by decision**: `consumer_law.pdf` is the one test source for every
+  evaluation (2026-12-04). So cross-document confusion and cross-act references aren't
+  measured. A second source would be its own task.
+- **Multi-version questions are out of scope.** `deduplication.md` (status, "Not built
+  yet") deferred its five «что изменилось между редакциями» questions to this task. They
+  need at least two redactions of the same law in the corpus, and the single test PDF has
+  one. Revisit only together with a second test source.
 - **Phoenix versions**: `arize-phoenix-client` needs Phoenix server ≥ 13.15. Compose uses
   `arizephoenix/phoenix:latest`. Pin the image once annotations work, so a Phoenix upgrade
   doesn't silently break them.
@@ -852,7 +905,9 @@ scores are too noisy to block every PR on. Split it:
 - [ ] Corpus reuse is keyed on the corpus fingerprint, not the PDF hash alone.
 - [ ] `test_judge_sanity.py` passes on the calibration set and aborts the session when it
       fails.
-- [ ] Deterministic hit@k / MRR / article-question checks exist and run in PR CI.
+- [ ] Deterministic hit@k / all-articles hit@k / MRR / article-question checks exist and run
+      in PR CI. Every metric is also reported per `hops` group.
+- [ ] Every testset row has `hops`, and at least 15 reviewed `multi` rows exist.
 - [ ] Each metric has an absolute floor and a paired-bootstrap regression gate against
       `tests/eval/baseline/summary.json`. The gate is skipped (with a warning) when the
       manifests aren't comparable.
